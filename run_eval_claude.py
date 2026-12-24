@@ -15,7 +15,7 @@ from anthropic.types.message_create_params import MessageCreateParamsNonStreamin
 from anthropic.types.messages.batch_create_params import Request
 from dotenv import load_dotenv
 
-from run_eval import SAMPLE, SCHEMA, SYSTEM, parse_label
+from run_eval import ERROR_PREFIX, SAMPLE, SCHEMA, SYSTEM, parse_label, save_predictions
 
 ROOT = Path(__file__).parent
 OUT_DIR = ROOT / "results"
@@ -68,7 +68,7 @@ def collect(client: anthropic.Anthropic, batch_id: str) -> dict[int, dict[str, o
             out[item_id] = {"raw": text, "pred": parse_label(text), "stop_reason": msg.stop_reason,
                             "input_tokens": msg.usage.input_tokens, "output_tokens": msg.usage.output_tokens}
         else:
-            out[item_id] = {"raw": f"ERROR: {result.result.type}", "pred": None, "stop_reason": None,
+            out[item_id] = {"raw": f"{ERROR_PREFIX}{result.result.type}", "pred": None, "stop_reason": None,
                             "input_tokens": 0, "output_tokens": 0}
     return out
 
@@ -96,7 +96,7 @@ def main() -> None:
     wall = time.perf_counter() - t0
 
     results = collect(client, batch.id)
-    rows = [{"id": i, **results.get(i, {"raw": "ERROR: missing", "pred": None, "stop_reason": None,
+    rows = [{"id": i, **results.get(i, {"raw": f"{ERROR_PREFIX}missing", "pred": None, "stop_reason": None,
                                          "input_tokens": 0, "output_tokens": 0})} for i in sample["id"]]
     out = pd.DataFrame(rows)
     out["eval_count"] = out["output_tokens"]
@@ -108,11 +108,11 @@ def main() -> None:
 
     OUT_DIR.mkdir(exist_ok=True)
     suffix = "" if variant == "off" else f"_{variant}"
-    out.to_csv(OUT_DIR / f"preds_{MODEL}{suffix}.csv", index=False)
     valid = out["pred"].notna().sum()
     print(f"{MODEL}: {valid}/{len(out)} valid, batch turnaround {wall:.0f}s, "
           f"tokens in={out['input_tokens'].sum()} out={out['output_tokens'].sum()}, est. cost ${cost:.4f}")
     print("stop reasons:", json.dumps(out["stop_reason"].value_counts(dropna=False).to_dict(), default=str))
+    save_predictions(out, OUT_DIR / f"preds_{MODEL}{suffix}.csv")
 
 
 if __name__ == "__main__":

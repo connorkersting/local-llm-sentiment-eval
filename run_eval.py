@@ -19,6 +19,7 @@ MODELS = [
 ]
 LABELS = ("positive", "negative", "neutral")
 PARALLEL = 4  # matches OLLAMA_NUM_PARALLEL on this machine
+ERROR_PREFIX = "ERROR: "  # marks a request that failed, as opposed to a reply that isn't a valid label
 
 SYSTEM = (
     "You are a financial analyst. Classify the sentiment of a sentence from financial news "
@@ -41,6 +42,20 @@ def parse_label(content: str) -> str | None:
     return label if label in LABELS else None
 
 
+def save_predictions(out: pd.DataFrame, path: Path) -> None:
+    """Write to a temporary file, then replace `path`, but only when every request got a reply.
+
+    A failed request is not a wrong answer, so a run with any error row exits non-zero and leaves the
+    existing file alone. The partial run stays in the .tmp file, which score.py doesn't read.
+    """
+    tmp = path.with_name(f"{path.name}.tmp")
+    out.to_csv(tmp, index=False)
+    failed = int(out["raw"].astype(str).str.startswith(ERROR_PREFIX).sum())
+    if failed:
+        sys.exit(f"{failed} of {len(out)} requests failed: {path.name} was not changed, partial run is in {tmp.name}")
+    tmp.replace(path)
+
+
 async def classify(client: httpx.AsyncClient, sem: asyncio.Semaphore, model: str, row: pd.Series) -> dict[str, object]:
     body: dict[str, object] = {
         "model": model,
@@ -59,7 +74,7 @@ async def classify(client: httpx.AsyncClient, sem: asyncio.Semaphore, model: str
             r.raise_for_status()
             data = r.json()
         except (httpx.HTTPError, json.JSONDecodeError) as exc:
-            return {"id": row["id"], "raw": f"ERROR: {exc}", "pred": None, "eval_count": 0, "eval_ns": 0}
+            return {"id": row["id"], "raw": f"{ERROR_PREFIX}{exc!r}", "pred": None, "eval_count": 0, "eval_ns": 0}
     return {
         "id": row["id"],
         "raw": data["message"]["content"],
@@ -73,7 +88,9 @@ async def run_model(model: str, sample: pd.DataFrame) -> pd.DataFrame:
     sem = asyncio.Semaphore(PARALLEL)
     async with httpx.AsyncClient(timeout=300) as client:
         # Warm-up: load the model before the clock starts so load time doesn't skew items/minute
-        await classify(client, asyncio.Semaphore(1), model, sample.iloc[0])
+        warm = await classify(client, asyncio.Semaphore(1), model, sample.iloc[0])
+        if str(warm["raw"]).startswith(ERROR_PREFIX):
+            sys.exit(f"{model}: warm-up failed, nothing written. {warm['raw']}")
         t0 = time.perf_counter()
         rows = await asyncio.gather(*(classify(client, sem, model, row) for _, row in sample.iterrows()))
         wall = time.perf_counter() - t0
@@ -89,8 +106,8 @@ async def main() -> None:
     for model in sys.argv[1:] or MODELS:  # optional: pass model names to re-run a subset
         res = await run_model(model, sample)
         safe = model.replace(":", "_").replace("/", "_")
-        res.to_csv(OUT_DIR / f"preds_{safe}.csv", index=False)
         print(f"{model}: {res['pred'].notna().sum()}/{len(res)} valid in {res['wall_seconds'].iloc[0]:.1f}s")
+        save_predictions(res, OUT_DIR / f"preds_{safe}.csv")
 
 
 if __name__ == "__main__":

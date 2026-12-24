@@ -6,3 +6,5 @@ __pycache__/
 !.env.example
 # Full source archive: re-download it from the URL in SOURCE.md instead of redistributing it
 data/raw/
+# Partial runs left behind when a request failed
+results/*.tmp
